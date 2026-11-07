@@ -7,7 +7,7 @@ warnings.filterwarnings("ignore", category=UserWarning, module="skimage.measure.
 
 import numpy as np
 from scipy.ndimage import gaussian_filter, median_filter, maximum_filter
-from skimage.measure import regionprops_table, label, shannon_entropy
+from skimage.measure import regionprops, regionprops_table, label, shannon_entropy
 from skimage.feature import graycomatrix, graycoprops
 from skimage.filters import threshold_otsu
 from skimage.morphology import remove_small_objects
