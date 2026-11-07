@@ -443,14 +443,6 @@ def main(datapath='.', extension='.tif', compute_dask_data=True, resolution_leve
         props_temp['slice'] = tuple(original_slice)
         nuclei_props_list.append(props_temp)
 
-    # measurements = regionprops_table(
-    #     nuclei_labels_downscaled,
-    #     intensity_image=downscaled_nuclei_channel,
-    #     properties=feature_properties,
-    #     spacing=downscaled_pixel_sizes,
-    # )
-
-    # nuclei_props = pd.DataFrame(measurements)
     nuclei_props = pd.DataFrame(nuclei_props_list)
 
     if compute_high_resolution_features:
