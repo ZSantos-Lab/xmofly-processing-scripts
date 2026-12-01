@@ -7,7 +7,7 @@ warnings.filterwarnings("ignore", category=UserWarning, module="skimage.measure.
 
 import numpy as np
 from scipy.ndimage import gaussian_filter, median_filter, maximum_filter
-from skimage.measure import regionprops_table, label, shannon_entropy
+from skimage.measure import regionprops, regionprops_table, label, shannon_entropy
 from skimage.feature import graycomatrix, graycoprops
 from skimage.filters import threshold_otsu
 from skimage.morphology import remove_small_objects
@@ -158,6 +158,17 @@ def main(datapath='.', extension='.tif', compute_dask_data=True, resolution_leve
     print(f"Processing {filename}...")
     # database_name = "name" # TODO: extract path and name from database
 
+    exm_factor_filepath = Path('/mnt/Data/nuno_martins/code/python_scripts_notebooks/czi_tests/info_tables/exm_factor_list.csv')
+    exm_factor_df = pd.read_csv(exm_factor_filepath)
+    exm_factor = exm_factor_df.loc[exm_factor_df['filename'] == filename, 'expansion_factor'].values[0]
+    print(f"Using expansion factor: {exm_factor}")
+
+    try:
+        exm_factor = float(exm_factor)  # Convert the expansion factor to a float
+    except:
+        print(f"Expansion factor ({exm_factor}) not available for this dataset. Exiting.")
+        exit(1)
+    
     current_dir = Path.cwd()
     save_path = current_dir / "nuclei_measurements_ext_confocallike"
     if not save_path.exists():
@@ -225,7 +236,7 @@ def main(datapath='.', extension='.tif', compute_dask_data=True, resolution_leve
 
     # Nuclei segmentation
     # full resolution data is used to segment nuclei, downscaled data is harder to segment
-    # guassian sigma for nuclei segmentation
+        # guassian sigma for nuclei segmentation
     nuclei_gauss = gaussian_filter(nuclei_channel_normalized, sigma=sigma_gaussian)
 
     threshold_nuclei_otsu = threshold_otsu(nuclei_gauss)
@@ -235,20 +246,37 @@ def main(datapath='.', extension='.tif', compute_dask_data=True, resolution_leve
     print(f"Found {nuclei_labels.max()} objects in the nuclei channel, before filtering")    
     
     nuclei_labels_filtered = remove_small_objects(nuclei_labels, min_size=min_voxel_volume)
-    print(f"Found {np.unique(nuclei_labels_filtered).size - 1} objects in the nuclei channel, after filtering with min size {min_voxel_volume} voxels")
+    print(f"Found {np.unique(nuclei_labels_filtered).size - 1} objects in the full scale nuclei channel, after filtering with min size {min_voxel_volume} voxels")
 
     # downscaling data to mimic confocal-like resolution
-    downscaled_nuclei_channel = downscale_local_mean(nuclei_channel_normalized, factors=(2,4,4))
-    downscaled_nuclei_channel = gaussian_filter(downscaled_nuclei_channel, sigma=2)
+    # estimating theoretical resolution after expansion
+    theoretical_resolution = np.array([0.650, 0.250, 0.250])
+    theoretical_resolution = theoretical_resolution * exm_factor
+    print(f"Theoretical resolution after expansion: {theoretical_resolution}")
+    exp_resolution_px = theoretical_resolution / pixel_sizes
+    print(f"Theoretical resolution in pixels after expansion: {exp_resolution_px}")
+    gaussian_sigma_px = exp_resolution_px / 2.355 # theoretical Gaussian sigma in pixels
+    print(f"Gaussian sigma in pixels adjusted to expansion factor: {gaussian_sigma_px}")
 
-    downscaled_nhsester_channel = downscale_local_mean(nhsester_channel_normalized, factors=(2,4,4))
-    downscaled_nhsester_channel = gaussian_filter(downscaled_nhsester_channel, sigma=2)
+    # estimating confocal resolution adjusted by expansion factor
+    confocal_resolution = np.array([pixel_sizes]) * exm_factor
+    confocal__resolution_target = np.array([0.300, 0.100, 0.100])
+    confocal_downscale_factors = confocal_resolution / confocal__resolution_target
+    confocal_downscale_factors = confocal_downscale_factors.round(0).astype(int)
+    confocal_downscale_factors = confocal_downscale_factors.squeeze()
+    print(f"Confocal downscaling factors: {confocal_downscale_factors}")
+
+    downscaled_nuclei_channel = gaussian_filter(nuclei_channel_normalized, sigma=gaussian_sigma_px)
+    downscaled_nuclei_channel = downscale_local_mean(image=downscaled_nuclei_channel, factors=tuple(confocal_downscale_factors))
+
+    downscaled_nhsester_channel = gaussian_filter(nhsester_channel_normalized, sigma=gaussian_sigma_px)
+    downscaled_nhsester_channel = downscale_local_mean(image=downscaled_nhsester_channel, factors=tuple(confocal_downscale_factors))
 
     nuclei_labels_downscaled = resize(nuclei_labels_filtered, downscaled_nuclei_channel.shape, order=0, preserve_range=True)
-    nuclei_labels_downscaled = median_filter(nuclei_labels_downscaled, size=4)
-    nuclei_labels_downscaled = maximum_filter(nuclei_labels_downscaled, size=3)
+    nuclei_labels_downscaled = median_filter(nuclei_labels_downscaled, size=tuple([1,2,2]))
+    nuclei_labels_downscaled = maximum_filter(nuclei_labels_downscaled, size=tuple([1,2,2]))
 
-    downscaled_pixel_sizes = tuple(ps * factor for ps, factor in zip(pixel_sizes, (2,4,4)))
+    downscaled_pixel_sizes = pixel_sizes * confocal_downscale_factors
     print(f"Downscaled pixel sizes: {downscaled_pixel_sizes}")
 
     print(f"Downscaled image dimensions: {downscaled_nuclei_channel.shape}")
@@ -274,13 +302,51 @@ def main(datapath='.', extension='.tif', compute_dask_data=True, resolution_leve
     else:
         feature_properties = ['label', 'area', 'area_bbox', 'bbox', 'centroid', 'num_pixels', 'slice']
 
-    measurements = regionprops_table(
+    measurements = regionprops(
         nuclei_labels_downscaled,
         intensity_image=downscaled_nuclei_channel,
-        properties=feature_properties,
         spacing=downscaled_pixel_sizes
     )
-    nuclei_props = pd.DataFrame(measurements)
+
+    nuclei_props_list = []
+    for measurement in tqdm(measurements, desc="Processing nuclei measurements"):
+        original_bbox = measurement.bbox
+        original_centroid = measurement.centroid
+        original_slice = measurement.slice
+        props_temp = None
+        try:
+            bbox_measurement = measurement.bbox
+            bbox_slice = tuple([slice(bbox_measurement[0], bbox_measurement[3]),slice(bbox_measurement[1], bbox_measurement[4]), slice(bbox_measurement[2], bbox_measurement[5])])
+            downscaled_labels_cropped = nuclei_labels_downscaled[bbox_slice]
+            downscaled_nuclei_cropped = downscaled_nuclei_channel[bbox_slice]
+            props_temp = regionprops_table(
+                downscaled_labels_cropped,
+                intensity_image=downscaled_nuclei_cropped,
+                properties=feature_properties,
+                spacing=downscaled_pixel_sizes
+            )
+        except:
+            downscaled_labels_cropped = downscaled_labels_cropped[downscaled_labels_cropped.shape[0]//2]
+            downscaled_nuclei_cropped = downscaled_nuclei_cropped[downscaled_nuclei_cropped.shape[0]//2]
+            props_temp = regionprops_table(
+                downscaled_labels_cropped,
+                intensity_image=downscaled_nuclei_cropped,
+                properties=feature_properties,
+                spacing=downscaled_pixel_sizes[1:]
+            )
+        props_temp['bbox-0'] = np.float64(original_bbox[0])
+        props_temp['bbox-1'] = np.float64(original_bbox[1])
+        props_temp['bbox-2'] = np.float64(original_bbox[2])
+        props_temp['bbox-3'] = np.float64(original_bbox[3])
+        props_temp['bbox-4'] = np.float64(original_bbox[4])
+        props_temp['bbox-5'] = np.float64(original_bbox[5])
+        props_temp['centroid-0'] = np.float64(original_centroid[0])
+        props_temp['centroid-1'] = np.float64(original_centroid[1])
+        props_temp['centroid-2'] = np.float64(original_centroid[2])
+        props_temp['slice'] = tuple(original_slice)
+        nuclei_props_list.append(props_temp)
+
+    nuclei_props = pd.DataFrame(nuclei_props_list)
 
     if compute_high_resolution_features:
         #clear unused vars from memory
